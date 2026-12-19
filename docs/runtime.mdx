@@ -290,7 +290,7 @@ max_wait = "5s"
 
 The sink starts processing when the read is ready, its byte budget is reached or the wait ends. Replace the old `poll_interval` field. A sink that still supplies it fails to start, even when `max_wait` is also present.
 
-The runtime selects `CommitPolicy::OnRead`. Offsets can advance before a plugin finishes its callback. A failed sink callback is recorded and does not cause the runtime to replay that batch. Deferred reads change waiting and batching, not this delivery guarantee.
+By default the runtime selects `CommitPolicy::OnRead`. Offsets can advance before a plugin finishes its callback. A failed sink callback is recorded and does not cause the runtime to replay that batch. Deferred reads change waiting and batching, not this delivery guarantee. A `[delivery]` table with `guarantee = "at_least_once"` makes a sink deliver at least once instead, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
 
 ## Exactly-once sources
 

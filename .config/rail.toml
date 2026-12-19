@@ -131,6 +131,12 @@ cargo_prerequisites = [
         { package = "iggy_connector_mqtt_source", target = { name = "iggy_connector_mqtt_source", kind = "cdylib" } },
     ] },
     { source_work = "cargo.test", when = [
+        { package = "iggy_connector_opensearch_sink", target = { name = "opensearch", kind = "test" } },
+    ], require = [
+        { package = "iggy-connectors", target = { name = "iggy-connectors", kind = "bin" } },
+        { package = "iggy_connector_opensearch_sink", target = { name = "iggy_connector_opensearch_sink", kind = "cdylib" } },
+    ] },
+    { source_work = "cargo.test", when = [
         { package = "iggy_connector_opensearch_source", target = { name = "opensearch", kind = "test" } },
     ], require = [
         { package = "iggy-connectors", target = { name = "iggy-connectors", kind = "bin" } },

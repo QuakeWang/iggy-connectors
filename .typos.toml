@@ -15,6 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+[default]
+extend-ignore-re = [
+    # A generated OpenSearch document ID, `iggy_` and 64 hex digits. typos
+    # reads letter runs inside the hash as misspelled words.
+    "iggy_[0-9a-f]{64}",
+]
+
 # Whitelist valid identifiers to avoid typos false positives
 [default.extend-identifiers]
 # NDJSON = Newline Delimited JSON, so "NdJson" is valid Rust CamelCase

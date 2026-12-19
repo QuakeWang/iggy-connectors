@@ -6370,6 +6370,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy_connector_opensearch_sink"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "axum-server",
+ "base64 0.23.1",
+ "bytes",
+ "ctor 1.0.14",
+ "dtor 1.0.7",
+ "iggy",
+ "iggy_common",
+ "iggy_connector_sdk",
+ "iggy_connector_testing",
+ "integration",
+ "opensearch",
+ "reqwest 0.13.5",
+ "reqwest-middleware",
+ "reqwest-retry",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "simd-json",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "iggy_connector_opensearch_source"
 version = "0.6.0"
 dependencies = [
