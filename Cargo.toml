@@ -48,6 +48,7 @@ members = [
     "sources/opensearch_source",
     "sources/oracle_xstream_source",
     "sources/postgres_source",
+    "sources/rabbitmq_source",
     "sources/random_source",
     "testing",
 ]

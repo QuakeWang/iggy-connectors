@@ -34,6 +34,8 @@ pub mod influxdb;
 pub mod influxdb_v3;
 /// PostgreSQL containers for polling and logical replication.
 pub mod postgres;
+/// `RabbitMQ` broker fixtures for source and sink tests.
+pub mod rabbitmq;
 /// Checks for continued delivery from the random source.
 pub mod random_source_liveness;
 

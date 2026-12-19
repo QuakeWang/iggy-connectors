@@ -6580,7 +6580,6 @@ dependencies = [
  "ctor 1.0.14",
  "dashmap",
  "dtor 1.0.7",
- "futures",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6591,10 +6590,37 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "testcontainers-modules",
  "tokio",
  "tracing",
- "uuid",
+]
+
+[[package]]
+name = "iggy_connector_rabbitmq_source"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "ctor 1.0.14",
+ "dashmap",
+ "dtor 1.0.7",
+ "futures",
+ "humantime",
+ "iggy_common",
+ "iggy_connector_sdk",
+ "iggy_connector_testing",
+ "integration",
+ "lapin",
+ "rand 0.10.5",
+ "reqwest 0.13.5",
+ "rustls",
+ "rustls-pemfile",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -6821,8 +6847,10 @@ dependencies = [
 name = "iggy_connector_testing"
 version = "0.0.1"
 dependencies = [
+ "futures",
  "iggy_common",
  "integration",
+ "lapin",
  "reqwest 0.13.5",
  "reqwest-middleware",
  "reqwest-retry",

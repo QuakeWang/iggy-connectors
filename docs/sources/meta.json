@@ -9,6 +9,7 @@
     "random",
     "mqtt",
     "http",
-    "fluss"
+    "fluss",
+    "rabbitmq"
   ]
 }
