@@ -194,11 +194,11 @@ suggest `/team-review <target>` in Claude Code or `$team-review <target>`
 in Codex.
 
 - [connector-review](.claude/skills/connector-review/SKILL.md): adversarial connectors PR or branch review with validation
-- [team-review](.claude/skills/team-review/SKILL.md): four expert review of a PR, branch, or ref range
+- [team-review](.claude/skills/team-review/SKILL.md): five experts review code and docs, then independent agents verify critical findings and warnings
 
 Review skills share [execution instructions](.claude/skills/team-review/references/execution.md)
 for target preparation and client-specific agent tools. `team-review`
-is a copy of the apache/iggy skill. Run
+is adapted from the apache/iggy skill. Run
 `./scripts/ci/skills.sh` to check skill metadata, links, and invocation policies.
 
 ## Repo-wide principles
