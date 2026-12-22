@@ -179,7 +179,6 @@ impl MqttDriver {
         request_capacity: usize,
         max_buffered_messages: usize,
     ) -> Result<Self, iggy_connector_sdk::Error> {
-        install_rustls_provider();
         let keep_alive = u16::try_from(keep_alive.as_secs()).map_err(|_| {
             iggy_connector_sdk::Error::InvalidConfigValue(format!(
                 "keep_alive must be at most {}s",
@@ -556,13 +555,6 @@ impl MqttDriver {
     }
 }
 
-fn install_rustls_provider() {
-    // A provider installed by the host takes precedence.
-    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .ok();
-}
-
 fn tls_configuration(
     config: &MqttSourceConfig,
 ) -> Result<TlsConfiguration, iggy_connector_sdk::Error> {
@@ -676,7 +668,14 @@ fn build_tls_config(
         }
         None => system_root_cert_store()?,
     };
-    let client_config = ClientConfig::builder().with_root_certificates(root_cert_store);
+    let client_config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| {
+        iggy_connector_sdk::Error::InvalidConfigValue(format!("invalid TLS versions: {error}"))
+    })?
+    .with_root_certificates(root_cert_store);
 
     let Some((client_certificates, client_key)) = client_auth else {
         return Ok(client_config.with_no_client_auth());

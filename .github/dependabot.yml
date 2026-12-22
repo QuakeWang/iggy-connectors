@@ -54,6 +54,11 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "parquet"
         update-types: ["version-update:semver-major"]
+      # scopedb-client 0.8 drops the row indexes that older servers send
+      # with a rejected batch, and lets Retry-After exceed max_retry_delay.
+      # When the ScopeDB sink no longer needs either, remove this entry.
+      - dependency-name: "scopedb-client"
+        versions: [">=0.8.0"]
     groups:
       rust:
         patterns:
