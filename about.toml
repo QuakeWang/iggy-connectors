@@ -43,6 +43,10 @@
 #       exception below mirrors apache/opendal and apache/paimon-rust.
 #       apache/iceberg-rust accepts globally; we follow the more
 #       conservative scoped pattern.
+#   bzip2-1.0.6 (scoped exception, not in general accept list)
+#       Permissive BSD-like license used only by libbz2-rs-sys.
+#       paimon pulls in bzip2 directly and through apache-avro.
+#       The exception follows apache/paimon-rust.
 accepted = [
     "Apache-2.0",
     "MIT",
@@ -72,6 +76,9 @@ ignore-transitive-dependencies = false
 
 # Per-crate license overrides. Each entry permits the listed license
 # only for that specific crate, not the workspace as a whole.
+
+[libbz2-rs-sys]
+accepted = ["bzip2-1.0.6"]
 
 [webpki-roots]
 accepted = ["CDLA-Permissive-2.0"]

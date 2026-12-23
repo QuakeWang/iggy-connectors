@@ -31,6 +31,7 @@ members = [
     "sinks/mongodb_sink",
     "sinks/opensearch_sink",
     "sinks/otlp_sink",
+    "sinks/paimon_sink",
     "sinks/postgres_sink",
     "sinks/questdb_sink",
     "sinks/quickwit_sink",
@@ -64,8 +65,13 @@ arc-swap = "1.9.5"
 arrow = "60.2.0"
 # Iceberg 0.11 passes Arrow 58 record batches and schemas across its writer API.
 arrow-array = "58.4.2"
+# Paimon 0.5 passes Arrow 59 record batches and schemas across its writer API.
+arrow-array-59 = { package = "arrow-array", version = "59.3.2" }
 arrow-json = "58.4.2"
+arrow-json-59 = { package = "arrow-json", version = "59.3.2" }
+arrow-ord-59 = { package = "arrow-ord", version = "59.3.2" }
 arrow-schema = "58.4.2"
+arrow-schema-59 = { package = "arrow-schema", version = "59.3.2" }
 assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros"] }
@@ -131,6 +137,7 @@ meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
 mimalloc = "0.1"
 mongodb = { version = "3.10.2", features = ["rustls-tls"] }
 opensearch = { version = "2.4.0", features = ["rustls-tls"], default-features = false }
+openssl-sys = "0.9.118"
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", features = ["log"] }
 opentelemetry-otlp = { version = "0.33.1", features = [
@@ -150,6 +157,7 @@ opentelemetry_sdk = { version = "0.33.1", features = [
     "experimental_logs_batch_log_processor_with_async_runtime",
     "experimental_trace_batch_span_processor_with_async_runtime",
 ] }
+paimon = { version = "=0.5.0", default-features = false, features = ["storage-fs"] }
 parquet = "60.2.0"
 pges-replication = "0.2.1"
 pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }

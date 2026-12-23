@@ -246,6 +246,7 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | [MongoDB](sinks/mongodb_sink/README.md)             | a MongoDB collection                                                    |
 | [OpenSearch](sinks/opensearch_sink/README.md)       | an OpenSearch index                                                     |
 | [OTLP](sinks/otlp_sink/README.md)                   | OpenTelemetry backends, as OTLP log records over HTTP                   |
+| [Apache Paimon](sinks/paimon_sink/README.md)        | an Apache Paimon append table in a local filesystem warehouse           |
 | [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables, with batched inserts, upserts and CDC application    |
 | [QuestDB](sinks/questdb_sink/README.md)             | QuestDB tables, through QWP over WebSocket, with store-and-forward      |
 | [Quickwit](sinks/quickwit_sink/README.md)           | a Quickwit index                                                        |
