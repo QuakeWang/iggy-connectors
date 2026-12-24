@@ -296,41 +296,57 @@ async fn validate_auto_indexes(table: &Table) -> Result<()> {
                 )));
             }
             let mut builder = empty.new_global_index_build_builder();
-            let (index, mut resolved) = if family == "vector" {
+            let (index, mut resolved, declared_kind) = if family == "vector" {
                 let vector = options.vector_index_options(None, &column, true)?;
                 let kind = vector.index_type.ok_or_else(|| {
                     invalid(format!("Missing vector index type for column {column:?}"))
                 })?;
-                // Declaration keys retain their casing, but the shard writer requires lowercase.
-                if !is_vindex_index_type(&kind) {
-                    return Err(invalid(format!(
-                        "Unsupported vector index type for {column}: {kind}"
-                    )));
-                }
-                (builder.with_index_type(&kind), vector.options)
+                let normalized = normalize_global_index_type(&kind)
+                    .filter(|normalized| is_vindex_index_type(normalized))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "Unsupported vector index type for {column}: {kind}"
+                        ))
+                    })?;
+                let declared_prefix = (kind != normalized).then(|| format!("{kind}."));
+                (
+                    builder.with_index_type(normalized),
+                    vector.options,
+                    declared_prefix,
+                )
             } else {
                 (
                     builder.with_index_type(family),
                     options.global_index_options(family, &column)?,
+                    None,
                 )
             };
             // CoreOptions already merged table defaults and column overrides.
+            if let Some(path) = resolved.get("global-index.external-path")
+                && !is_local_index_root(path)
+            {
+                return Err(invalid(format!(
+                    "global-index.external-path must be an absolute local path or local file:/ URI, got {path:?}"
+                )));
+            }
             validate_index_compaction(&resolved)?;
             resolved.retain(|key, value| values.get(key) != Some(value));
+            // Paimon 0.5.0 keeps declaration key casing in resolved options; any remaining
+            // non-lowercase prefix fails later during vindex shard builds.
+            if let Some(prefix) = declared_kind
+                && resolved.keys().any(|key| key.starts_with(&prefix))
+            {
+                return Err(invalid(format!(
+                    "Unsupported vector index type for {column}: {}",
+                    prefix.trim_end_matches('.')
+                )));
+            }
             let _messages = index
                 .with_index_column(&column)
                 .with_options(resolved)
                 .build()
                 .await?;
         }
-    }
-    if !owners.is_empty()
-        && let Some(path) = values.get("global-index.external-path")
-        && !is_local_index_root(path)
-    {
-        return Err(invalid(format!(
-            "global-index.external-path must be an absolute local path or local file:/ URI, got {path:?}"
-        )));
     }
     Ok(())
 }

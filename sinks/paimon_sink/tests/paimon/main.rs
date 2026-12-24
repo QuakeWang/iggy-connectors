@@ -33,7 +33,7 @@ use bytes::Bytes;
 use fixture::{
     AtLeastOnceFixture, AtMostOnceFixture, CompactionFixture, InvalidCompactionBufferFixture,
     InvalidManifestCompressionFixture, InvalidWriteOnlyFixture, PARTITIONS, PaimonFixture,
-    ROWS_PER_PARTITION, Row, RowKindFixture, TwoPartitionFixture,
+    ROWS_PER_PARTITION, Row, RowKindFixture,
 };
 use futures::future::try_join_all;
 use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
@@ -43,7 +43,7 @@ use iggy_common::{
 use iggy_connector_paimon_sink::PaimonSink;
 use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStatus, SinkInfoResponse};
 use iggy_connector_sdk::{
-    ConsumedMessage, Error, MessagesMetadata, Payload, Schema, Sink, TopicMetadata,
+    ConsumedMessage, Error, FlushPartition, MessagesMetadata, Payload, Schema, Sink, TopicMetadata,
 };
 use integration::harness::{TestHarness, seeds, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
@@ -94,11 +94,24 @@ async fn given_json_messages_when_consumed_should_read_back_the_paimon_rows(
     server(connectors_runtime(config_path = "tests/paimon/sink.toml")),
     seed = AtMostOnceFixture::seed_topics
 )]
-async fn given_multiple_topics_when_delivering_at_most_once_should_commit_all_rows(
+async fn given_at_most_once_delivery_when_starting_the_sink_should_refuse_to_open(
     harness: &TestHarness,
     fixture: AtMostOnceFixture,
 ) {
-    assert_multi_topic_delivery(harness, &fixture.0, AtMostOnceFixture::TOPICS).await;
+    let mut sink = PaimonSink::new(1, fixture.0.sink_config());
+    assert!(sink.requires_at_least_once());
+    sink.open().await.unwrap();
+    let error = consume_one(&sink, 1).await.unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidConfigValue(ref reason) if reason.contains("at_least_once")),
+        "{error:?}"
+    );
+    wait_for_runtime_log(harness, "requires at_least_once delivery from the runtime").await;
+    assert_eq!(fixture.0.rows().await.unwrap(), Vec::<Row>::new());
+    assert_eq!(
+        fixture.0.parquet_files().await.unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[iggy_harness(
@@ -120,9 +133,12 @@ async fn given_multiple_topics_when_delivering_at_least_once_should_commit_all_r
 )]
 async fn given_bad_rows_at_the_same_offset_when_consuming_should_log_each_partition(
     harness: &TestHarness,
-    fixture: TwoPartitionFixture,
+    fixture: PaimonFixture,
 ) {
     let client = harness.root_client().await.unwrap();
+    let stream = stream_id();
+    let topic = topic_id();
+    let group = CONSUMER_GROUP.try_into().unwrap();
     for partition in 0..2 {
         let mut messages = [
             IggyMessage::from(json!({"event_id": partition + 1}).to_string()),
@@ -130,18 +146,32 @@ async fn given_bad_rows_at_the_same_offset_when_consuming_should_log_each_partit
         ];
         client
             .send_messages(
-                &stream_id(),
-                &topic_id(),
+                &stream,
+                &topic,
                 &Partitioning::partition_id(partition),
                 &mut messages,
             )
             .await
             .unwrap();
+        wait_for_delivery_error(harness, &format!("JSON at partition {partition} offset 1:")).await;
+        if partition == 0 {
+            client
+                .join_consumer_group(&stream, &topic, &group)
+                .await
+                .unwrap();
+            wait_for_consumer_group_assignment(&client, &stream, &topic, &group, 1, TIMEOUT).await;
+            client
+                .store_consumer_offset(&Consumer::group(group.clone()), &stream, &topic, Some(0), 1)
+                .await
+                .unwrap();
+            client
+                .leave_consumer_group(&stream, &topic, &group)
+                .await
+                .unwrap();
+            restart_sink(harness).await;
+        }
     }
-    for partition in 0..2 {
-        wait_for_runtime_log(harness, &format!("JSON at partition {partition} offset 1:")).await;
-    }
-    assert_eq!(event_ids(&fixture.0.rows().await.unwrap()), [1, 2]);
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2]);
 }
 
 #[iggy_harness(
@@ -272,13 +302,29 @@ async fn given_a_bad_middle_row_when_skipped_should_recover_every_valid_row(
         [
             (1, Bytes::from_static(br#"{"event_id":0}"#)),
             (2, Bytes::from_static(br#"{"event_id":1}"#)),
-            (3, Bytes::from_static(br#"{"event_id":"invalid"}"#)),
+            (3, Bytes::from_static(br#"{"event_id":"secret_bad_value"}"#)),
             (4, Bytes::from_static(br#"{"event_id":3}"#)),
             (5, Bytes::from_static(br#"{"event_id":4}"#)),
         ],
     )
     .await;
-    wait_for_delivery_error(harness, "JSON at partition 0 offset 2: ").await;
+    wait_for_delivery_error(
+        harness,
+        "JSON at partition 0 offset 2: whilst decoding field 'event_id': failed to parse value as Int32",
+    )
+    .await;
+    let (stdout, stderr) = harness
+        .connectors_runtime()
+        .expect("runtime should be available")
+        .collect_logs();
+    assert!(!stdout.contains("secret_bad_value"));
+    assert!(!stderr.contains("secret_bad_value"));
+    assert_eq!(stored_offset(&client).await, None);
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [0, 1]);
+
+    // Restarting before advancing the offset must skip the already-committed prefix.
+    restart_sink(harness).await;
+    wait_for_runtime_log_count(harness, "JSON at partition 0 offset 2: ", 2).await;
     assert_eq!(stored_offset(&client).await, None);
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [0, 1]);
 
@@ -371,7 +417,7 @@ async fn given_invalid_multiset_counts_when_consumed_should_preserve_the_last_ch
     ),
     seed = seeds::connector_stream
 )]
-async fn given_a_commit_without_a_stored_offset_when_restarted_should_append_the_replayed_rows(
+async fn given_a_commit_without_a_stored_offset_when_restarted_should_skip_the_replayed_rows(
     harness: &mut TestHarness,
     fixture: PaimonFixture,
 ) {
@@ -401,8 +447,14 @@ async fn given_a_commit_without_a_stored_offset_when_restarted_should_append_the
         .await
         .expect("the runtime should restart");
 
-    let replayed = wait_for_rows(&fixture, 7, RESTART_TIMEOUT).await;
-    assert_eq!(event_ids(&replayed), [1, 2, 3, 4, 4, 5, 5]);
+    wait_for_runtime_log_with_timeout(
+        harness,
+        "Skipping 2 messages from offset: 3 to offset: 4",
+        1,
+        RESTART_TIMEOUT,
+    )
+    .await;
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3, 4, 5]);
     assert_eq!(stored_offset(&client).await, Some(2));
 
     // One more message reaches flush_max_messages and proves the replay can checkpoint.
@@ -412,7 +464,7 @@ async fn given_a_commit_without_a_stored_offset_when_restarted_should_append_the
         .rows()
         .await
         .expect("the Paimon table should be readable");
-    assert_eq!(event_ids(&final_rows), [1, 2, 3, 4, 4, 5, 5, 6]);
+    assert_eq!(event_ids(&final_rows), [1, 2, 3, 4, 5, 6]);
 }
 
 #[iggy_harness(
@@ -509,8 +561,10 @@ async fn given_nullable_vectors_when_consumed_should_store_null_vectors_and_reje
     )
     .await;
     wait_for_offset(&client, 2).await;
-    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3]);
-    assert_eq!(fixture.null_vectors().await.unwrap(), 1);
+    assert_eq!(
+        fixture.vector_rows().await.unwrap(),
+        [(1, Some(vec![1, 2])), (2, None), (3, Some(vec![3, 4])),]
+    );
     assert_ne!(fixture.parquet_files().await.unwrap(), Vec::<String>::new());
 
     send_payloads(
@@ -539,7 +593,15 @@ async fn given_nullable_vectors_when_consumed_should_store_null_vectors_and_reje
         () = wait_for_offset(&client, 5) => panic!("the invalid batch advanced the offset"),
     }
     assert_eq!(stored_offset(&client).await, Some(2));
-    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3, 4]);
+    assert_eq!(
+        fixture.vector_rows().await.unwrap(),
+        [
+            (1, Some(vec![1, 2])),
+            (2, None),
+            (3, Some(vec![3, 4])),
+            (4, Some(vec![5, 6])),
+        ]
+    );
 }
 
 #[iggy_harness(
@@ -963,8 +1025,7 @@ async fn given_concurrent_batches_when_compacting_should_commit_every_row_once()
     let fixture = PaimonFixture::new(&[("compaction.min.file-num", "2")])
         .await
         .unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     try_join_all((1..=12).map(|id| consume_one(&sink, id)))
         .await
         .unwrap();
@@ -1051,8 +1112,7 @@ async fn given_a_valid_compaction_buffer_when_two_batches_arrive_should_compact_
     ])
     .await
     .unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     consume_one(&sink, 1).await.unwrap();
     consume_one(&sink, 2).await.unwrap();
     let table = fixture.table().await.unwrap();
@@ -1096,8 +1156,7 @@ async fn given_valid_manifest_compression_when_writing_should_commit_the_row() {
         ])
         .await
         .unwrap();
-        let mut sink = PaimonSink::new(1, fixture.sink_config());
-        sink.open().await.unwrap();
+        let sink = open_sink(&fixture).await;
         consume_one(&sink, 1).await.unwrap();
         assert_committed_rows(&fixture, 1).await;
     }
@@ -1164,8 +1223,7 @@ async fn given_valid_parquet_overrides_when_writing_should_use_the_effective_opt
     ])
     .await
     .unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     consume_one(&sink, 1).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
 }
@@ -1266,20 +1324,36 @@ async fn given_invalid_vector_options_when_opening_should_reject_them_before_wri
 
 #[tokio::test]
 async fn given_an_ivf_flat_index_when_writing_should_publish_the_column_index() {
-    for kind in ["ivf-flat", "IVF-FLAT"] {
-        let fixture = PaimonFixture::new(&[
+    for options in [
+        &[
             ("row-tracking.enabled", "true"),
             ("global-index.vector.index-columns", "features"),
-            ("fields.features.global-index.vector.index-type", kind),
+            ("fields.features.global-index.vector.index-type", "ivf-flat"),
             (
                 "fields.features.global-index.vector.index-options",
                 r#"{"dimension":2,"nlist":1}"#,
             ),
-        ])
-        .await
-        .unwrap();
-        let mut sink = PaimonSink::new(1, fixture.sink_config());
-        sink.open().await.unwrap();
+        ][..],
+        &[
+            ("row-tracking.enabled", "true"),
+            ("global-index.vector.index-columns", "features"),
+            ("fields.features.global-index.vector.index-type", "IVF-FLAT"),
+            (
+                "fields.features.global-index.vector.index-options",
+                r#"{"dimension":2,"nlist":1}"#,
+            ),
+        ],
+        &[
+            ("row-tracking.enabled", "true"),
+            ("global-index.IVF-FLAT.index-columns", "features"),
+            ("IVF-FLAT.metric", "inner_product"),
+            ("IVF-FLAT.distance.metric", "inner_product"),
+            ("fields.features.dimension", "2"),
+            ("fields.features.nlist", "1"),
+        ],
+    ] {
+        let fixture = PaimonFixture::new(options).await.unwrap();
+        let sink = open_sink(&fixture).await;
         consume_row(
             &sink,
             1,
@@ -1344,6 +1418,16 @@ async fn given_non_local_data_or_index_paths_when_opening_should_reject_them_bef
         .await
         .unwrap();
         assert_invalid_table_options(&fixture, "global-index.external-path").await;
+
+        let column_override = format!(r#"{{"global-index.external-path":"{path}"}}"#);
+        let overridden = PaimonFixture::new(&[
+            ("row-tracking.enabled", "true"),
+            ("global-index.btree.index-columns", "event_id"),
+            ("fields.event_id.index-options", &column_override),
+        ])
+        .await
+        .unwrap();
+        assert_invalid_table_options(&overridden, "global-index.external-path").await;
     }
 }
 
@@ -1419,8 +1503,7 @@ async fn given_valid_local_external_paths_when_writing_should_commit_and_read_ro
         ],
     ] {
         let fixture = PaimonFixture::new(&options).await.unwrap();
-        let mut sink = PaimonSink::new(1, fixture.sink_config());
-        sink.open().await.unwrap();
+        let sink = open_sink(&fixture).await;
         consume_one(&sink, 1).await.unwrap();
         assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
     }
@@ -1429,8 +1512,7 @@ async fn given_valid_local_external_paths_when_writing_should_commit_and_read_ro
 #[tokio::test]
 async fn given_an_altered_schema_when_decoding_fails_should_report_schema_mismatch() {
     let fixture = PaimonFixture::new(&[]).await.unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     fixture
         .alter_table(SchemaChange::add_column(
             "extra".into(),
@@ -1525,8 +1607,7 @@ async fn given_compatible_global_indexes_when_writing_should_commit_the_row() {
         ],
     ] {
         let fixture = PaimonFixture::new(options).await.unwrap();
-        let mut sink = PaimonSink::new(1, fixture.sink_config());
-        sink.open().await.unwrap();
+        let sink = open_sink(&fixture).await;
         consume_one(&sink, 1).await.unwrap();
         assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
         if !options.contains(&("write-only", "true")) {
@@ -1540,8 +1621,7 @@ async fn given_unindexed_rows_when_opening_should_validate_without_creating_file
     let fixture = PaimonFixture::new(&[("row-tracking.enabled", "true")])
         .await
         .unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let mut sink = open_sink(&fixture).await;
     consume_one(&sink, 1).await.unwrap();
     sink.close().await.unwrap();
     fixture
@@ -1553,6 +1633,7 @@ async fn given_unindexed_rows_when_opening_should_validate_without_creating_file
         .unwrap();
     let files = fixture.files().await.unwrap();
     sink.open().await.unwrap();
+    sink.enable_at_least_once().unwrap();
     assert_eq!(fixture.files().await.unwrap(), files);
     consume_one(&sink, 2).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2]);
@@ -1568,8 +1649,7 @@ async fn given_a_rejected_row_when_consuming_should_commit_only_the_valid_prefix
         Payload::Json(simd_json::json!({"time": 86_400_000})),
     ] {
         let fixture = PaimonFixture::new(&[]).await.unwrap();
-        let mut sink = PaimonSink::new(1, fixture.sink_config());
-        sink.open().await.unwrap();
+        let sink = open_sink(&fixture).await;
         let messages = vec![
             consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
             consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
@@ -1587,8 +1667,7 @@ async fn given_a_rejected_row_when_consuming_should_commit_only_the_valid_prefix
 #[tokio::test]
 async fn given_a_replaced_table_when_schema_ids_match_should_reject_the_stale_writer() {
     let fixture = PaimonFixture::new(&[]).await.unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     let original = fixture.table().await.unwrap();
     fixture.replace_table().await.unwrap();
     let replacement = fixture.table().await.unwrap();
@@ -1601,10 +1680,335 @@ async fn given_a_replaced_table_when_schema_ids_match_should_reject_the_stale_wr
 }
 
 #[tokio::test]
+async fn given_a_reopened_sink_when_redelivering_committed_offsets_should_skip_them() {
+    let fixture = PaimonFixture::new(&[("compaction.min.file-num", "2")])
+        .await
+        .unwrap();
+    let mut first = open_sink(&fixture).await;
+    consume_batch(
+        &first,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
+        ],
+    )
+    .await
+    .unwrap();
+    first.close().await.unwrap();
+
+    let reopened = open_sink(&fixture).await;
+    consume_batch(
+        &reopened,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    reopened
+        .flush(
+            &TopicMetadata {
+                stream: "stream".into(),
+                topic: "topic".into(),
+            },
+            &[FlushPartition {
+                partition_id: PARTITION_ID,
+                offset: 2,
+            }],
+        )
+        .await
+        .unwrap();
+    consume_batch(
+        &reopened,
+        vec![consumed_message(
+            3,
+            Payload::Json(simd_json::json!({"event_id": 3})),
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn given_a_sparse_batch_when_replayed_with_the_missing_offset_should_deliver_it() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let mut first = open_sink(&fixture).await;
+    consume_batch(
+        &first,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    first.close().await.unwrap();
+
+    // Replaying the same sparse offsets skips both without duplicating rows.
+    let mut same_config = open_sink(&fixture).await;
+    consume_batch(
+        &same_config,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [0, 2]);
+    same_config.close().await.unwrap();
+
+    // When a previously skipped offset becomes valid on replay, it must not be dropped.
+    let mut reopened = open_sink(&fixture).await;
+    consume_batch(
+        &reopened,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    let rows = event_ids(&fixture.rows().await.unwrap());
+    assert_eq!(rows, [0, 1, 2, 2]);
+    let snapshots_after_gap_fill = fixture
+        .table()
+        .await
+        .unwrap()
+        .snapshot_manager()
+        .list_all_ids()
+        .await
+        .unwrap()
+        .len();
+    reopened.close().await.unwrap();
+
+    // Replaying the full batch again merges both appends for the same last message and skips all three.
+    let second_reopen = open_sink(&fixture).await;
+    consume_batch(
+        &second_reopen,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [0, 1, 2, 2]);
+    assert_eq!(
+        fixture
+            .table()
+            .await
+            .unwrap()
+            .snapshot_manager()
+            .list_all_ids()
+            .await
+            .unwrap()
+            .len(),
+        snapshots_after_gap_fill
+    );
+}
+
+#[tokio::test]
+async fn given_an_external_truncate_when_redelivering_to_the_same_sink_should_reappend_the_rows() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let sink = open_sink(&fixture).await;
+    consume_one(&sink, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+
+    fixture
+        .table()
+        .await
+        .unwrap()
+        .new_write_builder()
+        .try_new_commit()
+        .unwrap()
+        .truncate_table()
+        .await
+        .unwrap();
+    assert_eq!(fixture.rows().await.unwrap(), Vec::<Row>::new());
+
+    // Redelivering to the same live sink must detect the OVERWRITE snapshot and reappend.
+    consume_one(&sink, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+}
+
+#[tokio::test]
+async fn given_an_external_truncate_followed_by_an_append_when_redelivering_should_reappend_cleared_rows()
+ {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let sink = open_sink(&fixture).await;
+    consume_one(&sink, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+
+    fixture
+        .table()
+        .await
+        .unwrap()
+        .new_write_builder()
+        .try_new_commit()
+        .unwrap()
+        .truncate_table()
+        .await
+        .unwrap();
+    consume_one(&sink, 2).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [2]);
+
+    // An intervening append must not upgrade the pre-truncate cache entry as still valid.
+    consume_batch(
+        &sink,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    let rows = event_ids(&fixture.rows().await.unwrap());
+    assert!(rows.contains(&1), "{rows:?}");
+    assert!(rows.contains(&2), "{rows:?}");
+}
+
+#[tokio::test]
+async fn given_a_compact_after_overwrite_with_stale_properties_when_replaying_should_reappend_cleared_rows()
+ {
+    let fixture = PaimonFixture::new(&[("compaction.min.file-num", "3")])
+        .await
+        .unwrap();
+    let mut first = open_sink(&fixture).await;
+    consume_one(&first, 1).await.unwrap();
+    first.close().await.unwrap();
+
+    let table = fixture.table().await.unwrap();
+    let stale_properties = table
+        .snapshot_manager()
+        .get_snapshot(1)
+        .await
+        .unwrap()
+        .properties()
+        .cloned()
+        .unwrap();
+
+    // External truncate clears row 1, then external appends + a COMPACT carrying row 1's stale
+    // properties simulate auto-compaction racing with an intervening OVERWRITE.
+    table
+        .new_write_builder()
+        .try_new_commit()
+        .unwrap()
+        .truncate_table()
+        .await
+        .unwrap();
+    let other_topic = TopicMetadata {
+        stream: "external".into(),
+        topic: "external".into(),
+    };
+    let mut external = open_sink(&fixture).await;
+    for event_id in [11_u64, 12_u64] {
+        external
+            .consume(
+                &other_topic,
+                MessagesMetadata {
+                    partition_id: PARTITION_ID,
+                    current_offset: event_id,
+                    schema: Schema::Json,
+                },
+                vec![consumed_message(
+                    event_id,
+                    Payload::Json(simd_json::json!({"event_id": event_id})),
+                )],
+            )
+            .await
+            .unwrap();
+    }
+    external.close().await.unwrap();
+
+    let compact_table = table.copy_with_options(HashMap::from([(
+        "compaction.min.file-num".into(),
+        "2".into(),
+    )]));
+    let compact = compact_table.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let executor = compact.new_executor().unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        results.push(executor.execute(task).await.unwrap());
+    }
+    assert!(!results.is_empty());
+    compact
+        .new_commit()
+        .unwrap()
+        .with_snapshot_properties(stale_properties)
+        .commit_compact(results)
+        .await
+        .unwrap();
+    let latest = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.commit_kind(), &CommitKind::COMPACT);
+
+    let reopened = open_sink(&fixture).await;
+    consume_one(&reopened, 1).await.unwrap();
+    let rows = event_ids(&fixture.rows().await.unwrap());
+    assert!(rows.contains(&1), "{rows:?}");
+    assert!(rows.contains(&11), "{rows:?}");
+    assert!(rows.contains(&12), "{rows:?}");
+}
+
+#[tokio::test]
+async fn given_mixed_partition_histories_when_replaying_should_not_drop_new_messages() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let mut old_sink = open_sink(&fixture).await;
+    consume_batch(
+        &old_sink,
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 0}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(2, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ],
+    )
+    .await
+    .unwrap();
+    old_sink.close().await.unwrap();
+
+    let new_message = |offset: u64, event_id: u64| {
+        let mut msg = consumed_message(
+            offset,
+            Payload::Json(simd_json::json!({"event_id": event_id})),
+        );
+        msg.id = u128::from(event_id);
+        msg.timestamp = 1_000 + offset;
+        msg
+    };
+
+    let mut new_sink = open_sink(&fixture).await;
+    consume_batch(&new_sink, vec![new_message(0, 100)])
+        .await
+        .unwrap();
+    consume_batch(&new_sink, vec![new_message(3, 103)])
+        .await
+        .unwrap();
+    new_sink.close().await.unwrap();
+
+    let reopened = open_sink(&fixture).await;
+    consume_batch(&reopened, vec![new_message(0, 100), new_message(1, 101)])
+        .await
+        .unwrap();
+    let rows = event_ids(&fixture.rows().await.unwrap());
+    assert!(rows.contains(&101), "{rows:?}");
+    assert_eq!(rows, [0, 1, 2, 100, 101, 103]);
+}
+
+#[tokio::test]
 async fn given_a_blocked_manifest_path_when_committing_should_retry_an_unconfirmed_append() {
     let fixture = PaimonFixture::new(&[]).await.unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
     let snapshots = fixture.table().await.unwrap().snapshot_manager();
     let blocked = snapshots.manifest_dir();
     tokio::fs::write(&blocked, b"blocked").await.unwrap();
@@ -1627,8 +2031,7 @@ async fn given_a_blocked_data_path_when_consuming_should_allow_retry_after_recov
     .await
     .unwrap();
     let table = fixture.table().await.unwrap();
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
-    sink.open().await.unwrap();
+    let sink = open_sink(&fixture).await;
 
     let blocked = Path::new(table.location()).join("data");
     tokio::fs::write(&blocked, b"blocked").await.unwrap();
@@ -1796,6 +2199,14 @@ async fn open_error(fixture: &PaimonFixture) -> Error {
     error
 }
 
+async fn open_sink(fixture: &PaimonFixture) -> PaimonSink {
+    let mut sink = PaimonSink::new(1, fixture.sink_config());
+    sink.open().await.expect("test sink should open");
+    sink.enable_at_least_once()
+        .expect("test sink should enable at_least_once");
+    sink
+}
+
 async fn consume_one(sink: &PaimonSink, event_id: u64) -> Result<(), Error> {
     consume_row(sink, event_id, simd_json::json!({"event_id": event_id})).await
 }
@@ -1841,7 +2252,7 @@ async fn consume_batch(sink: &PaimonSink, messages: Vec<ConsumedMessage>) -> Res
 }
 
 async fn seed_two_partitions(client: &IggyClient) -> Result<(), seeds::SeedError> {
-    seeds::connector_stream(client).await?;
+    seed_paimon_group(client).await?;
     client
         .create_partitions(&stream_id(), &topic_id(), 1)
         .await?;
@@ -1935,18 +2346,32 @@ async fn restart_sink(harness: &TestHarness) {
 }
 
 async fn wait_for_runtime_log(harness: &TestHarness, reason: &str) {
+    wait_for_runtime_log_with_timeout(harness, reason, 1, TIMEOUT).await;
+}
+
+async fn wait_for_runtime_log_count(harness: &TestHarness, reason: &str, count: usize) {
+    wait_for_runtime_log_with_timeout(harness, reason, count, TIMEOUT).await;
+}
+
+async fn wait_for_runtime_log_with_timeout(
+    harness: &TestHarness,
+    reason: &str,
+    count: usize,
+    timeout: Duration,
+) {
     let runtime = harness
         .connectors_runtime()
         .expect("runtime should be available");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         let (stdout, stderr) = runtime.collect_logs();
-        if stdout.contains(reason) || stderr.contains(reason) {
+        let found = stdout.matches(reason).count() + stderr.matches(reason).count();
+        if found >= count {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected runtime log containing {reason:?}"
+            "expected at least {count} runtime logs containing {reason:?}, found {found}"
         );
         sleep(POLL_INTERVAL).await;
     }

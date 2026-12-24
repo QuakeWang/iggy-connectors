@@ -216,16 +216,37 @@ impl PaimonFixture {
         Ok(rows)
     }
 
-    pub async fn null_vectors(&self) -> Result<usize> {
-        let mut nulls = 0;
+    pub async fn vector_rows(&self) -> Result<Vec<(i32, Option<Vec<i32>>)>> {
+        let mut rows = Vec::new();
         for batch in self.batches().await? {
+            let ids = batch
+                .column_by_name("event_id")
+                .and_then(|column| column.as_any().downcast_ref::<Int32Array>())
+                .context("expected an Int32 event_id column")?;
             let vectors = batch
                 .column_by_name("embedding")
                 .and_then(|column| column.as_any().downcast_ref::<FixedSizeListArray>())
                 .context("expected a FixedSizeList embedding column")?;
-            nulls += vectors.null_count();
+            for (index, id) in ids.iter().enumerate() {
+                let vector = if vectors.is_null(index) {
+                    None
+                } else {
+                    let values = vectors.value(index);
+                    let elements = values
+                        .as_primitive_opt::<Int32Type>()
+                        .context("expected Int32 embedding elements")?;
+                    Some(
+                        elements
+                            .iter()
+                            .map(|element| element.context("expected a non-null embedding element"))
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                };
+                rows.push((id.context("expected a non-null event_id")?, vector));
+            }
         }
-        Ok(nulls)
+        rows.sort_unstable();
+        Ok(rows)
     }
 
     pub async fn parquet_files(&self) -> Result<Vec<String>> {
@@ -398,25 +419,6 @@ impl<const AT_LEAST_ONCE: bool> TestFixture for MultiTopicFixture<AT_LEAST_ONCE>
                 "at_most_once".into(),
             );
         }
-        envs
-    }
-}
-
-pub struct TwoPartitionFixture(pub PaimonFixture);
-
-#[async_trait]
-impl TestFixture for TwoPartitionFixture {
-    async fn setup() -> Result<Self, TestBinaryError> {
-        PaimonFixture::setup().await.map(Self)
-    }
-
-    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        let mut envs = self.0.connectors_runtime_envs();
-        // At least once stops the topic after the first rejection.
-        envs.insert(
-            "IGGY_CONNECTORS_SINK_PAIMON_DELIVERY_GUARANTEE".into(),
-            "at_most_once".into(),
-        );
         envs
     }
 }

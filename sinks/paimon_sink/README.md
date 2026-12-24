@@ -16,7 +16,8 @@ Automatic compaction requires a positive integer for `write.compaction.paralleli
 positive memory size for `write-buffer-size`. The sink also checks compaction reader settings.
 Automatically maintained global indexes require `row-tracking.enabled = true` and compatible
 column types. The sink checks index types, column options, and compaction thresholds at
-startup. Each column can appear only once across all automatic index declarations.
+startup, while Paimon validates some training parameters only when building non-empty index
+shards. Each column can appear only once across all automatic index declarations.
 Paimon skips both automatic maintenance steps when `write-only = true`.
 
 Start with the [example connector configuration](../../runtime/example_config/connectors/paimon_sink.toml).
@@ -54,20 +55,28 @@ The sink rejects tables with Boolean or composite `MAP` keys at startup because 
 nonzero digits. `TIME` values must also be representable in whole milliseconds.
 Time strings must use seconds from `00` through `59`, which excludes leap seconds.
 
-With `at_least_once`, the sink commits each batch to Paimon before the runtime stores
-its consumer group offset. If the runtime stops after the snapshot is committed but
-before the offset is stored, restarting the connector appends those rows again.
-The sink does not deduplicate replayed messages.
-Restart recovery covers runtime process restarts; crash durability after sudden host
-power loss depends on the underlying local filesystem and Paimon's local file commit
-behavior.
+The Paimon sink requires `[delivery]` with `guarantee = "at_least_once"` and refuses to open
+with `at_most_once`. The sink commits each batch to Paimon before the runtime stores its
+consumer group offset.
+
+Each committed snapshot records the appended stream, topic, partition ID, first offset, and
+last message identity in Paimon snapshot properties (`iggy.*`). When the runtime redelivers
+messages after a crash between snapshot commit and offset store, an uncertain commit error, or
+a restart after a rejected row, the sink reads recent snapshots and skips messages the table
+already holds instead of appending them again. Only a proven contiguous prefix of a
+redelivered batch is skipped; if a gap appears (for example when a previously skipped offset
+becomes valid), that message and the remaining messages in the batch are appended. If
+snapshots have expired or a redelivered batch does not carry the last message of a recorded
+append, the sink cannot prove the prefix and appends the batch again. Restart recovery covers runtime process restarts; crash
+durability after sudden host power loss depends on the underlying local filesystem and
+Paimon's local file commit behavior.
 
 Before each batch, the sink checks the table location, schema, and options on disk.
-With `at_least_once`, a missing or changed table stops delivery for the affected topic.
+A missing or changed table stops delivery for the affected topic.
 Stop writes before dropping or altering the table. Restart the connector after changes
 to load the new schema and options.
 
-With `at_least_once`, the failure stage determines which rows reached Paimon.
+The failure stage determines which rows reached Paimon.
 
 - **Runtime decoding or transformation.** By default, malformed JSON or a failed
   transform stops delivery before the runtime sends any row of the batch to the sink.
@@ -77,18 +86,14 @@ With `at_least_once`, the failure stage determines which rows reached Paimon.
   row's partition and offset. The call fails without writing the remaining rows.
   `invalid_messages = "skip"` does not apply to plugin errors.
 
-When delivery stops, the stored offset stays below the rejected message. Restarting
-can duplicate rows already committed. Before manually skipping a row rejected by the
-plugin, verify that all preceding rows reached Paimon. Use an SDK client to join the
-sink's consumer group and wait for assignment of the affected partition. Store the
-rejected row's offset from the plugin log, leave the group, then restart the sink with
-`POST /sinks/paimon/restart`.
+When delivery stops, the stored offset stays below the rejected message. Restarting skips
+already-committed rows when Paimon snapshots still prove the committed prefix before failing
+on the same rejected message. To skip a row rejected by the plugin, verify that all preceding
+rows reached Paimon, use an SDK client to join the sink's consumer group and wait for
+assignment of the affected partition, store the rejected row's offset from the plugin log,
+leave the group, then restart the sink with `POST /sinks/paimon/restart`.
 
-Omitting `[delivery]` defaults to `at_most_once`. Offsets advance on poll. The runtime
-skips messages it cannot decode or transform. If the plugin rejects a row, that row
-and the remaining rows in the same call are lost. Later calls continue.
-
-With `at_least_once`, the runtime retries transient failures indefinitely by default.
+The runtime retries transient failures indefinitely by default.
 A failed commit can leave unreferenced Parquet files on each attempt. Set
 `retry_max_attempts` in `[delivery]` to bound retries and use Paimon's orphan file
 cleanup to remove stale files.
