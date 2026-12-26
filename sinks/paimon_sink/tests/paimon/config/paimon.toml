@@ -30,6 +30,7 @@ batch_length = 5
 consumer_group = "paimon_sink_consumer"
 
 [plugin_config]
+sink_id = "paimon_sink"
 warehouse = "/tmp/iggy-paimon-test-warehouse"
 database = "poc"
 table = "events"

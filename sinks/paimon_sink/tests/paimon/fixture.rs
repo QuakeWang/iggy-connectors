@@ -107,7 +107,12 @@ impl PaimonFixture {
     }
 
     pub fn sink_config(&self) -> PaimonSinkConfig {
+        self.sink_config_with_id("paimon_sink")
+    }
+
+    pub fn sink_config_with_id(&self, sink_id: &str) -> PaimonSinkConfig {
         PaimonSinkConfig {
+            sink_id: sink_id.to_owned(),
             warehouse: self.warehouse.path().to_path_buf(),
             database: DATABASE.to_owned(),
             table: TABLE.to_owned(),
@@ -152,16 +157,23 @@ impl PaimonFixture {
         Ok(counts)
     }
 
-    pub async fn decimal_values(&self, name: &str) -> Result<Vec<i128>> {
-        let mut amounts = Vec::new();
+    pub async fn decimal_rows(&self, name: &str) -> Result<Vec<(i32, Option<i128>)>> {
+        let mut rows = Vec::new();
         for batch in self.batches().await? {
+            let ids = batch
+                .column_by_name("event_id")
+                .and_then(|column| column.as_any().downcast_ref::<Int32Array>())
+                .context("expected an Int32 event_id column")?;
             let column = batch
                 .column_by_name(name)
                 .and_then(|column| column.as_any().downcast_ref::<Decimal128Array>())
                 .with_context(|| format!("expected a Decimal128 {name} column"))?;
-            amounts.extend(column.iter().flatten());
+            for (id, amount) in ids.iter().zip(column.iter()) {
+                rows.push((id.context("expected a non-null event_id")?, amount));
+            }
         }
-        Ok(amounts)
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        Ok(rows)
     }
 
     pub async fn ratings(&self) -> Result<Vec<f32>> {

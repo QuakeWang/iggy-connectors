@@ -52,6 +52,8 @@ sink_connector!(PaimonSink);
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaimonSinkConfig {
+    /// Stable identity of this logical sink, isolating redelivery from other sinks writing to the same table.
+    pub sink_id: String,
     /// Absolute path to the local warehouse directory.
     pub warehouse: PathBuf,
     /// Database containing the destination table.
@@ -117,17 +119,30 @@ impl Sink for PaimonSink {
         };
         let held = destination
             .held
-            .held_count(&origin, &destination.table, &messages)
+            .held_count(
+                &origin,
+                &destination.table,
+                &messages,
+                &destination.commit_lock,
+            )
             .await?;
         let messages = if held == 0 {
             messages
         } else {
+            if held == messages.len() {
+                destination.ensure_current_table().await?;
+            }
+            info!(
+                "Skipping {held} messages from offset: {} to offset: {} ({origin}) that Paimon table {} already holds",
+                messages[0].offset,
+                messages[held - 1].offset,
+                destination.table.identifier()
+            );
+            if held == messages.len() {
+                return Ok(());
+            }
             messages.into_iter().skip(held).collect()
         };
-        if messages.is_empty() {
-            destination.ensure_current_table().await?;
-            return Ok(());
-        }
         let (committed_rows, rejection) = destination
             .append_messages(self.id, &origin, messages, MAX_DECODER_BATCH_SIZE)
             .await?;
@@ -186,6 +201,11 @@ struct Destination {
 
 impl Destination {
     async fn open(config: &PaimonSinkConfig) -> Result<Self, Error> {
+        if config.sink_id.trim().is_empty() {
+            return Err(Error::InvalidConfigValue(
+                "sink_id must not be empty".to_owned(),
+            ));
+        }
         let warehouse = config
             .warehouse
             .to_str()
@@ -258,7 +278,7 @@ impl Destination {
             table,
             schema,
             commit_lock: Mutex::new(()),
-            held: HeldMessages::default(),
+            held: HeldMessages::new(config.sink_id.clone()),
         })
     }
 
@@ -363,7 +383,11 @@ impl Destination {
     ) -> Result<usize, Error> {
         let mut committer = active
             .committer
-            .with_snapshot_properties(snapshot_properties(origin, &active.append));
+            .with_snapshot_properties(snapshot_properties(
+                &self.held.sink_id,
+                origin,
+                &active.append,
+            ));
         let confirmation = Arc::new(AppendConfirmation::default());
         committer
             .add_commit_callback(confirmation.clone())
@@ -380,7 +404,7 @@ impl Destination {
         if let Err(error) = Box::pin(committer.commit(messages)).await {
             let Some(snapshot_id) = confirmation.snapshot_id.get() else {
                 // The snapshot may have been published before the error surfaced; reload on retry.
-                self.held.forget(origin).await;
+                self.held.forget().await;
                 return Err(write_error(&error, Error::CatalogCommitError));
             };
             warn!(
@@ -436,8 +460,8 @@ impl AppendConfirmation {
         (id > 0).then_some(id)
     }
 
-    fn record_snapshot(&self, kind: &CommitKind, id: i64) {
-        if kind == &CommitKind::APPEND {
+    fn record_snapshot(&self, kind: &CommitKind, delta_record_count: Option<i64>, id: i64) {
+        if kind == &CommitKind::APPEND && delta_record_count.is_some_and(|count| count > 0) {
             let _snapshot_id = self.snapshot_id.get_or_init(|| id);
             let _initialized = self.latest_snapshot_id.compare_exchange(
                 0,
@@ -460,7 +484,11 @@ impl AppendConfirmation {
 #[async_trait]
 impl CommitCallback for AppendConfirmation {
     async fn call(&self, context: &CommitCallbackContext) -> paimon::Result<()> {
-        self.record_snapshot(context.snapshot.commit_kind(), context.snapshot.id());
+        self.record_snapshot(
+            context.snapshot.commit_kind(),
+            context.snapshot.delta_record_count(),
+            context.snapshot.id(),
+        );
         Ok(())
     }
 }
@@ -944,23 +972,46 @@ mod tests {
 
     #[test]
     fn given_commit_callbacks_when_recording_snapshots_should_advance_only_contiguously() {
-        let contiguous = AppendConfirmation::default();
-        contiguous.record_snapshot(&CommitKind::APPEND, 1);
-        contiguous.record_snapshot(&CommitKind::COMPACT, 2);
-        assert_eq!(contiguous.snapshot_id.get().copied(), Some(1));
-        assert_eq!(contiguous.latest_snapshot_id(), Some(2));
+        for maintenance in [CommitKind::COMPACT, CommitKind::APPEND] {
+            for (id, expected) in [(2, 2), (3, 1)] {
+                let confirmation = AppendConfirmation::default();
+                confirmation.record_snapshot(&CommitKind::APPEND, Some(3), 1);
+                confirmation.record_snapshot(&maintenance, Some(0), id);
+                assert_eq!(confirmation.snapshot_id.get().copied(), Some(1));
+                assert_eq!(confirmation.latest_snapshot_id(), Some(expected));
+            }
+        }
+    }
 
-        let gapped = AppendConfirmation::default();
-        gapped.record_snapshot(&CommitKind::APPEND, 1);
-        gapped.record_snapshot(&CommitKind::COMPACT, 3);
-        assert_eq!(gapped.snapshot_id.get().copied(), Some(1));
-        assert_eq!(gapped.latest_snapshot_id(), Some(1));
+    #[test]
+    fn given_an_append_without_positive_delta_when_recording_should_not_confirm_data() {
+        for delta in [None, Some(0), Some(-1)] {
+            let confirmation = AppendConfirmation::default();
+            confirmation.record_snapshot(&CommitKind::APPEND, delta, 1);
+            assert_eq!(confirmation.snapshot_id.get(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_blank_sink_id_when_opening_should_reject_it() {
+        for sink_id in ["", "  \t"] {
+            let config = PaimonSinkConfig {
+                sink_id: sink_id.to_owned(),
+                warehouse: PathBuf::from("/tmp/test"),
+                database: "poc".to_owned(),
+                table: "events".to_owned(),
+            };
+            assert!(matches!(
+                Destination::open(&config).await,
+                Err(Error::InvalidConfigValue(reason)) if reason == "sink_id must not be empty"
+            ));
+        }
     }
 
     #[test]
     fn given_an_unknown_plugin_option_when_deserializing_should_reject_it() {
         let error = serde_json::from_str::<PaimonSinkConfig>(
-            r#"{"warehouse":"/tmp/test","database":"poc","table":"events","unknown_option":"typo"}"#,
+            r#"{"sink_id":"paimon_sink","warehouse":"/tmp/test","database":"poc","table":"events","unknown_option":"typo"}"#,
         )
         .unwrap_err();
         assert!(error.to_string().contains("unknown field `unknown_option`"));
@@ -1954,6 +2005,7 @@ mod tests {
             let mut sink = PaimonSink::new(
                 1,
                 PaimonSinkConfig {
+                    sink_id: "paimon_sink".to_owned(),
                     warehouse: warehouse.path().to_path_buf(),
                     database: "testing".to_owned(),
                     table: table.to_owned(),
@@ -2306,6 +2358,7 @@ mod tests {
             .create_table(&Identifier::new("testing", "events"), schema, false)
             .await?;
         Ok(PaimonSinkConfig {
+            sink_id: "paimon_sink".to_owned(),
             warehouse: warehouse.to_path_buf(),
             database: "testing".to_owned(),
             table: "events".to_owned(),

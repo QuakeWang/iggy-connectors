@@ -24,6 +24,14 @@ Start with the [example connector configuration](../../runtime/example_config/co
 Set the warehouse to an absolute local path without a `file://` prefix. Set the target database
 and table, then enable the connector.
 
+```toml
+[plugin_config]
+sink_id = "paimon_sink"
+warehouse = "/tmp/paimon-warehouse"
+database = "example"
+table = "events"
+```
+
 Each JSON object supplies one row. The sink rejects unknown fields and missing non-nullable
 columns. Omitted nullable columns are written as `NULL`. If a producer adds a field, update
 the table schema and restart the connector before sending the new field.
@@ -59,8 +67,15 @@ The Paimon sink requires `[delivery]` with `guarantee = "at_least_once"` and ref
 with `at_most_once`. The sink commits each batch to Paimon before the runtime stores its
 consumer group offset.
 
-Each committed snapshot records the appended stream, topic, partition ID, first offset, and
-last message identity in Paimon snapshot properties (`iggy.*`). When the runtime redelivers
+The `sink_id` field is required. Give each logical sink or consumer group writing to the
+same table a distinct, nonempty ID and keep it stable across restarts. The sink records
+this ID in `iggy.sink-id`. Snapshots with a missing or different ID cannot prove delivery.
+Reusing an ID can cause one sink to skip another sink's messages.
+
+The sink scans backwards until the first missing snapshot or overwrite. Only appends with
+a positive row count can prove delivery. Each data append records the stream, topic,
+partition ID, first offset, and last message identity in Paimon snapshot properties
+(`iggy.*`). When the runtime redelivers
 messages after a crash between snapshot commit and offset store, an uncertain commit error, or
 a restart after a rejected row, the sink reads recent snapshots and skips messages the table
 already holds instead of appending them again. Only a proven contiguous prefix of a

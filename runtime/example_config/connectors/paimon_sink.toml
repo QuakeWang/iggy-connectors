@@ -32,6 +32,7 @@ max_wait = "5s"
 consumer_group = "paimon_sink_connector"
 
 [plugin_config]
+sink_id = "paimon_sink"
 warehouse = "/tmp/paimon-warehouse"
 database = "example"
 table = "events"

@@ -27,6 +27,8 @@ mod fixture;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -40,7 +42,7 @@ use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
 use iggy_common::{
     Consumer, ConsumerGroupClient, ConsumerOffsetClient, Identifier, MessageClient, PartitionClient,
 };
-use iggy_connector_paimon_sink::PaimonSink;
+use iggy_connector_paimon_sink::{PaimonSink, PaimonSinkConfig};
 use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStatus, SinkInfoResponse};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, FlushPartition, MessagesMetadata, Payload, Schema, Sink, TopicMetadata,
@@ -50,9 +52,13 @@ use integration::iggy_harness;
 use paimon::spec::{
     CommitKind, DataType, IntType, Schema as PaimonSchema, SchemaChange, VarCharType,
 };
+use paimon::table::Table;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use tokio::time::{Instant, sleep};
+use tracing::field::Field;
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
 integration::install_log_capture!();
 
@@ -632,8 +638,8 @@ async fn given_a_lossy_decimal_when_consumed_should_preserve_the_last_checkpoint
     wait_for_rows(&fixture, 3, TIMEOUT).await;
     wait_for_offset(&client, 2).await;
     assert_eq!(
-        fixture.decimal_values("amount").await.unwrap(),
-        [123_456_789_012_345_678]
+        fixture.decimal_rows("amount").await.unwrap(),
+        [(1, Some(123_456_789_012_345_678)), (2, None), (3, None)]
     );
 
     send_payloads(
@@ -690,8 +696,8 @@ async fn given_exact_scientific_decimals_when_consumed_should_round_trip_and_sto
     .await;
     wait_for_offset(&client, 2).await;
     assert_eq!(
-        fixture.decimal_values("small_amount").await.unwrap(),
-        [10, 10, 0]
+        fixture.decimal_rows("small_amount").await.unwrap(),
+        [(1, Some(10)), (2, Some(10)), (3, Some(0))]
     );
 }
 
@@ -1617,6 +1623,41 @@ async fn given_compatible_global_indexes_when_writing_should_commit_the_row() {
 }
 
 #[tokio::test]
+async fn given_automatic_indexes_when_appending_batches_should_load_history_only_once() {
+    let fixture = PaimonFixture::new(&[
+        ("row-tracking.enabled", "true"),
+        ("global-index.btree.index-columns", "event_id"),
+    ])
+    .await
+    .unwrap();
+    let sink = open_sink(&fixture).await;
+    let logs = Arc::new(ReplayLogs::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+    for event_id in 1..=3 {
+        consume_one(&sink, event_id).await.unwrap();
+    }
+
+    let snapshots = fixture
+        .table()
+        .await
+        .unwrap()
+        .snapshot_manager()
+        .list_all()
+        .await
+        .unwrap();
+    assert_eq!(snapshots.len(), 6);
+    for [data, index] in snapshots.as_chunks::<2>().0 {
+        assert_eq!(data.commit_kind(), &CommitKind::APPEND);
+        assert_eq!(data.delta_record_count(), Some(1));
+        assert_eq!(index.commit_kind(), &CommitKind::APPEND);
+        assert_eq!(index.delta_record_count(), Some(0));
+        assert!(index.index_manifest().is_some());
+    }
+    assert_eq!(logs.scans.load(Ordering::Relaxed), 1);
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3]);
+}
+
+#[tokio::test]
 async fn given_unindexed_rows_when_opening_should_validate_without_creating_files() {
     let fixture = PaimonFixture::new(&[("row-tracking.enabled", "true")])
         .await
@@ -1814,22 +1855,217 @@ async fn given_a_sparse_batch_when_replayed_with_the_missing_offset_should_deliv
 }
 
 #[tokio::test]
+async fn given_two_sinks_when_replaying_the_same_message_should_deduplicate_each_sink_separately() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    for _ in 0..2 {
+        for (sink_id, label) in [("sink_a", "from_a"), ("sink_b", "from_b")] {
+            let mut sink = open_config(fixture.sink_config_with_id(sink_id)).await;
+            consume_row(&sink, 1, simd_json::json!({"event_id": 1, "label": label}))
+                .await
+                .unwrap();
+            sink.close().await.unwrap();
+        }
+        assert_eq!(
+            fixture.rows().await.unwrap(),
+            [(1, Some("from_a".into())), (1, Some("from_b".into()))]
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_a_missing_overwrite_when_replaying_should_stop_at_the_snapshot_gap() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let batch = || {
+        vec![
+            consumed_message(0, Payload::Json(simd_json::json!({"event_id": 1}))),
+            consumed_message(1, Payload::Json(simd_json::json!({"event_id": 2}))),
+        ]
+    };
+    let mut first = open_sink(&fixture).await;
+    consume_batch(&first, batch()).await.unwrap();
+    first.close().await.unwrap();
+
+    let table = fixture.table().await.unwrap();
+    truncate(&table).await;
+    let external = open_config(fixture.sink_config_with_id("external")).await;
+    consume_one(&external, 3).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    assert_eq!(
+        snapshots.get_snapshot(2).await.unwrap().commit_kind(),
+        &CommitKind::OVERWRITE
+    );
+    tokio::fs::remove_file(snapshots.snapshot_path(2))
+        .await
+        .unwrap();
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), [1, 3]);
+
+    let reopened = open_sink(&fixture).await;
+    consume_batch(&reopened, batch()).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn given_a_stale_latest_hint_across_a_gap_when_consuming_should_fail_before_skipping_or_writing()
+ {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let mut sink = open_sink(&fixture).await;
+    consume_one(&sink, 1).await.unwrap();
+    let table = fixture.table().await.unwrap();
+    truncate(&table).await;
+    let external = open_config(fixture.sink_config_with_id("external")).await;
+    consume_one(&external, 3).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    let hint = Path::new(&snapshots.snapshot_dir()).join("LATEST");
+    tokio::fs::remove_file(snapshots.snapshot_path(2))
+        .await
+        .unwrap();
+    tokio::fs::write(&hint, b"1").await.unwrap();
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), [1, 3]);
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), Some(1));
+
+    let logs = Arc::new(ReplayLogs::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+    assert!(matches!(
+        consume_one(&sink, 1).await,
+        Err(Error::WriteFailure(_))
+    ));
+    sink.close().await.unwrap();
+    for event_id in [1, 2] {
+        let reopened = open_sink(&fixture).await;
+        assert!(matches!(
+            consume_one(&reopened, event_id).await,
+            Err(Error::WriteFailure(reason)) if reason.contains("LATEST hint (1) lags behind snapshot 3")
+        ));
+    }
+    assert_eq!(logs.skips.load(Ordering::Relaxed), 0);
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), [1, 3]);
+
+    tokio::fs::write(hint, b"3").await.unwrap();
+    let recovered = open_sink(&fixture).await;
+    consume_one(&recovered, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 3]);
+}
+
+#[tokio::test]
+async fn given_a_zero_row_append_after_truncate_when_replaying_should_ignore_stale_properties() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let mut first = open_sink(&fixture).await;
+    consume_one(&first, 1).await.unwrap();
+    first.close().await.unwrap();
+    let table = fixture.table().await.unwrap();
+    let snapshot = table.snapshot_manager().get_snapshot(1).await.unwrap();
+    truncate(&table).await;
+    append_without_rows(&table, snapshot.properties().unwrap()).await;
+    assert_eq!(
+        table.snapshot_manager().list_all_ids().await.unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(fixture.rows().await.unwrap(), Vec::<Row>::new());
+
+    let reopened = open_sink(&fixture).await;
+    consume_one(&reopened, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+}
+
+#[tokio::test]
+async fn given_a_zero_row_append_when_replaying_should_reach_the_earlier_data_append() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let mut first = open_sink(&fixture).await;
+    consume_one(&first, 1).await.unwrap();
+    first.close().await.unwrap();
+    let table = fixture.table().await.unwrap();
+    append_without_rows(&table, &HashMap::new()).await;
+
+    let reopened = open_sink(&fixture).await;
+    consume_one(&reopened, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+}
+
+#[tokio::test]
+async fn given_concurrent_partitions_when_replaying_should_share_one_scan_per_table_version() {
+    let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+    let mut first = open_sink(&fixture).await;
+    for partition_id in 0..2 {
+        consume_partition(&first, partition_id).await.unwrap();
+    }
+    first.close().await.unwrap();
+
+    let sink = open_sink(&fixture).await;
+    let logs = Arc::new(ReplayLogs::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+    let replay =
+        || try_join_all((0..12).map(|partition_id| consume_partition(&sink, partition_id)));
+    replay().await.unwrap();
+    assert_eq!(logs.scans.load(Ordering::Relaxed), 1);
+    assert_eq!(logs.skips.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        event_ids(&fixture.rows().await.unwrap()),
+        (0..12).collect::<Vec<_>>()
+    );
+
+    truncate(&fixture.table().await.unwrap()).await;
+    replay().await.unwrap();
+    assert_eq!(logs.scans.load(Ordering::Relaxed), 2);
+    assert_eq!(logs.skips.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        event_ids(&fixture.rows().await.unwrap()),
+        (0..12).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn given_an_external_append_when_revalidating_a_replay_should_log_the_skip_once() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let sink = open_sink(&fixture).await;
+    consume_one(&sink, 1).await.unwrap();
+    let external = open_config(fixture.sink_config_with_id("external")).await;
+    consume_one(&external, 2).await.unwrap();
+
+    let logs = Arc::new(ReplayLogs::default());
+    let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+    consume_one(&sink, 1).await.unwrap();
+    assert_eq!(logs.skips.load(Ordering::Relaxed), 1);
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2]);
+}
+
+#[tokio::test]
+async fn given_an_external_truncate_when_replaying_ambiguous_offsets_should_not_warn_about_old_rows()
+ {
+    for offset in [0, 1] {
+        let fixture = PaimonFixture::new(&[]).await.unwrap();
+        let sink = open_sink(&fixture).await;
+        consume_batch(
+            &sink,
+            vec![
+                consumed_message(0, Payload::Json(simd_json::json!({"event_id": 1}))),
+                consumed_message(1, Payload::Json(simd_json::json!({"event_id": 2}))),
+            ],
+        )
+        .await
+        .unwrap();
+        truncate(&fixture.table().await.unwrap()).await;
+        let mut replay = consumed_message(offset, Payload::Json(simd_json::json!({"event_id": 1})));
+        if offset == 1 {
+            replay.id = 99;
+        }
+
+        let logs = Arc::new(ReplayLogs::default());
+        let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+        consume_batch(&sink, vec![replay]).await.unwrap();
+        assert_eq!(logs.scans.load(Ordering::Relaxed), 1);
+        assert_eq!(logs.history_warnings.load(Ordering::Relaxed), 0);
+        assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
+    }
+}
+
+#[tokio::test]
 async fn given_an_external_truncate_when_redelivering_to_the_same_sink_should_reappend_the_rows() {
     let fixture = PaimonFixture::new(&[]).await.unwrap();
     let sink = open_sink(&fixture).await;
     consume_one(&sink, 1).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
 
-    fixture
-        .table()
-        .await
-        .unwrap()
-        .new_write_builder()
-        .try_new_commit()
-        .unwrap()
-        .truncate_table()
-        .await
-        .unwrap();
+    truncate(&fixture.table().await.unwrap()).await;
     assert_eq!(fixture.rows().await.unwrap(), Vec::<Row>::new());
 
     // Redelivering to the same live sink must detect the OVERWRITE snapshot and reappend.
@@ -1845,16 +2081,7 @@ async fn given_an_external_truncate_followed_by_an_append_when_redelivering_shou
     consume_one(&sink, 1).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1]);
 
-    fixture
-        .table()
-        .await
-        .unwrap()
-        .new_write_builder()
-        .try_new_commit()
-        .unwrap()
-        .truncate_table()
-        .await
-        .unwrap();
+    truncate(&fixture.table().await.unwrap()).await;
     consume_one(&sink, 2).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [2]);
 
@@ -1895,13 +2122,7 @@ async fn given_a_compact_after_overwrite_with_stale_properties_when_replaying_sh
 
     // External truncate clears row 1, then external appends + a COMPACT carrying row 1's stale
     // properties simulate auto-compaction racing with an intervening OVERWRITE.
-    table
-        .new_write_builder()
-        .try_new_commit()
-        .unwrap()
-        .truncate_table()
-        .await
-        .unwrap();
+    truncate(&table).await;
     let other_topic = TopicMetadata {
         stream: "external".into(),
         topic: "external".into(),
@@ -2199,8 +2420,104 @@ async fn open_error(fixture: &PaimonFixture) -> Error {
     error
 }
 
+#[derive(Default)]
+struct ReplayLogs {
+    scans: AtomicUsize,
+    skips: AtomicUsize,
+    history_warnings: AtomicUsize,
+}
+
+impl Subscriber for ReplayLogs {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target().starts_with("iggy_connector_paimon_sink")
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            if field.name() == "message" {
+                let message = format!("{value:?}");
+                if message.starts_with("Loading snapshot history") {
+                    self.scans.fetch_add(1, Ordering::Relaxed);
+                } else if message.starts_with("Skipping ") {
+                    self.skips.fetch_add(1, Ordering::Relaxed);
+                } else if message.contains("has a new history")
+                    || message.contains("carries no message that proves")
+                {
+                    self.history_warnings.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+async fn truncate(table: &Table) {
+    table
+        .new_write_builder()
+        .try_new_commit()
+        .expect("create truncate commit")
+        .truncate_table()
+        .await
+        .expect("truncate table");
+}
+
+async fn append_without_rows(table: &Table, properties: &HashMap<String, String>) {
+    // An empty commit has the same delivery evidence as an index-only APPEND.
+    let commit = table
+        .new_write_builder()
+        .try_new_commit()
+        .expect("create empty commit")
+        .with_ignore_empty_commit(false)
+        .with_snapshot_properties(properties.clone());
+    Box::pin(commit.commit(Vec::new()))
+        .await
+        .expect("publish empty append");
+    let latest = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .expect("read latest snapshot")
+        .expect("empty append should publish a snapshot");
+    assert_eq!(latest.commit_kind(), &CommitKind::APPEND);
+    assert_eq!(latest.delta_record_count(), Some(0));
+    if !properties.is_empty() {
+        assert_eq!(latest.properties(), Some(properties));
+    }
+}
+
+async fn consume_partition(sink: &PaimonSink, partition_id: u32) -> Result<(), Error> {
+    sink.consume(
+        &TopicMetadata {
+            stream: "stream".into(),
+            topic: "topic".into(),
+        },
+        MessagesMetadata {
+            partition_id,
+            current_offset: 0,
+            schema: Schema::Json,
+        },
+        vec![consumed_message(
+            0,
+            Payload::Json(simd_json::json!({"event_id": partition_id})),
+        )],
+    )
+    .await
+}
+
 async fn open_sink(fixture: &PaimonFixture) -> PaimonSink {
-    let mut sink = PaimonSink::new(1, fixture.sink_config());
+    open_config(fixture.sink_config()).await
+}
+
+async fn open_config(config: PaimonSinkConfig) -> PaimonSink {
+    let mut sink = PaimonSink::new(1, config);
     sink.open().await.expect("test sink should open");
     sink.enable_at_least_once()
         .expect("test sink should enable at_least_once");
